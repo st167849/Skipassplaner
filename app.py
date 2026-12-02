@@ -4,6 +4,8 @@ import streamlit as st
 # 2026/2027 High Season Adult Rates (EUR)
 FULL_3V_DAY = 84.20
 FULL_3V_SAT = 67.30  # Online promo booked by Friday 23:59
+MENUIRE_SAT = 41.00  # Les Menuires/St-Martin online Saturday promo (booked by Fri 23:59)
+
 FULL_3V_MULTI = {
     1: 84.20,
     2: 168.40,
@@ -26,12 +28,12 @@ SKI_A_LA_CARTE_3V_DAY = 75.70
 LIBERTE_UPFRONT = 30.00  # Hands-free auto-billing
 LIBERTE_3V_DAY = 75.78   # -10% off €84.20
 
-# Single-Area Sun-Fri Rates: (public_day, liberte_day, 6_day_consecutive)
-AREA_RATES = {
-    "courchevel": (77.00, 69.30, 385.00),
-    "val_thorens": (73.50, 62.48, 367.50),  # Liberté gives -15% in VT/Orelle
-    "meribel": (71.20, 64.08, 356.00),
-    "les_menuires": (70.00, 63.00, 350.00),
+# Single-Area Sun-Fri Rates: (label, public_day, liberte_day, 6_day_consecutive)
+AREAS = {
+    "val_thorens": ("Val Thorens / Orelle", 73.50, 62.48, 367.50),  # Liberté gives -15% in VT/Orelle
+    "meribel": ("Méribel Valley", 71.20, 64.08, 356.00),
+    "les_menuires": ("Les Menuires / St-Martin", 70.00, 63.00, 350.00),
+    "courchevel": ("Courchevel Valley", 77.00, 69.30, 385.00),
 }
 
 
@@ -45,21 +47,53 @@ class OptionResult:
     notes: str
 
 
+def allocate_saturdays(
+    saturdays: int,
+    full_3v_days: int,
+    area_days: dict[str, int],
+) -> tuple[int, int, int, dict[str, int]]:
+    """
+    Assigns available Saturdays to the days that save the most money:
+    1. Full 3V days (€67.30 Sat online vs €75.70-€84.20 Sun-Fri)
+    2. Les Menuires days (€41.00 Sat online vs €70.00 Sun-Fri)
+    3. Remaining most-expensive local days (€67.30 Full 3V Sat online vs €71.20-€77.00 local)
+    """
+    sat_on_3v = min(saturdays, full_3v_days)
+    sun_fri_3v = full_3v_days - sat_on_3v
+    remaining_sats = saturdays - sat_on_3v
+
+    sun_fri_area = dict(area_days)
+    sat_menuires = min(remaining_sats, sun_fri_area["les_menuires"])
+    sun_fri_area["les_menuires"] -= sat_menuires
+    remaining_sats -= sat_menuires
+
+    sat_other_local = 0
+    for area_key in ("courchevel", "val_thorens", "meribel", "les_menuires"):
+        if remaining_sats == 0:
+            break
+        take = min(remaining_sats, sun_fri_area[area_key])
+        sun_fri_area[area_key] -= take
+        sat_other_local += take
+        remaining_sats -= take
+
+    return sun_fri_3v, sat_on_3v + sat_other_local, sat_menuires, sun_fri_area
+
+
 def evaluate_options(
     total_days: int,
     consecutive: bool,
     calendar_span: int,
     saturdays: int,
-    mode: str,
-    area: str,
-    sun_fri_full_3v: int,
+    full_3v_days: int,
+    area_days: dict[str, int],
     adults: int,
     youths: int,
 ) -> list[OptionResult]:
     group_size = adults + youths
-    sun_fri_days = total_days - saturdays
-    local_sun_fri_days = sun_fri_days - sun_fri_full_3v
-    local_pub, local_lib, local_6d = AREA_RATES[area]
+    sun_fri_3v, sat_3v_tickets, sat_menuires_tickets, sun_fri_area = allocate_saturdays(
+        saturdays, full_3v_days, area_days
+    )
+    local_sun_fri_total = sum(sun_fri_area.values())
     results: list[OptionResult] = []
 
     def add(name: str, per_person: float, hands_free: bool, needs_shipping: bool, notes: str) -> None:
@@ -73,6 +107,18 @@ def evaluate_options(
                 notes=notes,
             )
         )
+
+    # Calculate Sun-Fri local costs (Direct Online vs Pass 3 Vallées Liberté)
+    local_direct_cost = sum(
+        days * AREAS[k][1] for k, days in sun_fri_area.items()
+    )
+    local_liberte_cost = sum(
+        days * AREAS[k][2] for k, days in sun_fri_area.items()
+    )
+
+    area_summary = ", ".join(
+        f"{days}d {AREAS[k][0]}" for k, days in area_days.items() if days > 0
+    )
 
     # 1. Family Flex check (5 or 6 consecutive days, 3+ people, max 2 adults + min 1 youth)
     if (
@@ -91,39 +137,39 @@ def evaluate_options(
         )
 
     # 2. Direct Online Single-Day Passes (no subscription, no shipping)
-    if mode == "full":
-        direct_pp = saturdays * FULL_3V_SAT + sun_fri_days * FULL_3V_DAY
-        add(
-            "Direct Online Single-Day Passes (Full 3V)",
-            direct_pp,
-            hands_free=False,
-            needs_shipping=False,
-            notes=f"{saturdays} Sat (€67.30) + {sun_fri_days} Sun-Fri (€84.20); buy Sat before Fri 23:59",
-        )
-    else:
-        direct_pp = (
-            saturdays * FULL_3V_SAT
-            + sun_fri_full_3v * FULL_3V_DAY
-            + local_sun_fri_days * local_pub
-        )
-        add(
-            "Direct Online Single-Day Passes (Mixed/Local)",
-            direct_pp,
-            hands_free=False,
-            needs_shipping=False,
-            notes=f"{saturdays} Sat 3V + {sun_fri_full_3v} Full 3V + {local_sun_fri_days} {area} (€{local_pub:.2f})",
-        )
+    direct_pp = (
+        sat_3v_tickets * FULL_3V_SAT
+        + sat_menuires_tickets * MENUIRE_SAT
+        + sun_fri_3v * FULL_3V_DAY
+        + local_direct_cost
+    )
+    direct_label = (
+        "Direct Online Single-Day Passes (Full 3V)"
+        if local_sun_fri_total == 0 and sat_menuires_tickets == 0
+        else "Direct Online Single-Day Passes (Per-Day Tickets)"
+    )
+    add(
+        direct_label,
+        direct_pp,
+        hands_free=False,
+        needs_shipping=False,
+        notes=f"{full_3v_days}d Full 3V + {area_summary or '0d local'} (book Sat passes by Fri 23:59)",
+    )
 
     # 3. Direct Consecutive Multi-Day Pass (must cover entire calendar_span)
     if calendar_span in FULL_3V_MULTI:
-        if mode == "single" and sun_fri_full_3v == 0 and calendar_span in (5, 6) and (saturdays == 0 or calendar_span == 6):
-            add(
-                f"Direct {calendar_span}-Day Single-Area Pass ({area})",
-                local_6d,
-                hands_free=True,
-                needs_shipping=False,
-                notes="Consecutive calendar days; single valley only",
-            )
+        active_areas = [k for k, d in area_days.items() if d > 0]
+        if full_3v_days == 0 and len(active_areas) == 1 and calendar_span in (5, 6):
+            only_area = active_areas[0]
+            label_area, _, _, price_6d = AREAS[only_area]
+            if saturdays == 0 or calendar_span == 6:
+                add(
+                    f"Direct {calendar_span}-Day Single-Area Pass ({label_area})",
+                    price_6d,
+                    hands_free=True,
+                    needs_shipping=False,
+                    notes=f"Covers {calendar_span} consecutive days in {label_area} only",
+                )
         add(
             f"Direct {calendar_span}-Day Consecutive Full 3V Pass",
             FULL_3V_MULTI[calendar_span],
@@ -135,49 +181,52 @@ def evaluate_options(
     # 4. Pass 3 Vallées Liberté (auto-detects single valley vs full 3V each day)
     liberte_pp = (
         LIBERTE_UPFRONT
-        + saturdays * FULL_3V_SAT
-        + sun_fri_full_3v * LIBERTE_3V_DAY
-        + local_sun_fri_days * local_lib
+        + sat_3v_tickets * FULL_3V_SAT
+        + sat_menuires_tickets * MENUIRE_SAT
+        + sun_fri_3v * LIBERTE_3V_DAY
+        + local_liberte_cost
     )
     add(
         "Pass 3 Vallées Liberté (€30/yr)",
         liberte_pp,
         hands_free=True,
         needs_shipping=True,
-        notes="Auto-bills single-valley (-10%/-15%) or full 3V (-10%, Sat -20%) per day",
+        notes="Auto-bills single-valley (-10%/-15%) or full 3V (-10%, Sat -20%) each day",
     )
 
     # 5. Passe Montagne App Reload (for Full 3V Sun-Fri days)
-    if sun_fri_full_3v > 0:
+    if sun_fri_3v > 0:
         pm_pp = (
             PASSE_MONTAGNE_UPFRONT
-            + saturdays * FULL_3V_SAT
-            + sun_fri_full_3v * PASSE_MONTAGNE_3V_DAY
-            + local_sun_fri_days * local_pub
+            + sat_3v_tickets * FULL_3V_SAT
+            + sat_menuires_tickets * MENUIRE_SAT
+            + sun_fri_3v * PASSE_MONTAGNE_3V_DAY
+            + local_direct_cost
         )
-        label = (
+        pm_label = (
             "Passe Montagne (€10 + €3 card)"
-            if local_sun_fri_days == 0
+            if local_sun_fri_total == 0
             else "Hybrid: Passe Montagne (3V days) + Direct Online (local days)"
         )
         add(
-            label,
+            pm_label,
             pm_pp,
             hands_free=False,
             needs_shipping=True,
-            notes="Load Full 3V days in app each morning; buy local days online",
+            notes="Load Full 3V days in app each morning; buy single-area days online",
         )
 
         # 6. Passe Montagne + Ski à la Carte (hands-free auto-billing on Full 3V days)
         salc_pp = (
             SKI_A_LA_CARTE_UPFRONT
-            + saturdays * FULL_3V_SAT
-            + sun_fri_full_3v * SKI_A_LA_CARTE_3V_DAY
-            + local_sun_fri_days * local_pub
+            + sat_3v_tickets * FULL_3V_SAT
+            + sat_menuires_tickets * MENUIRE_SAT
+            + sun_fri_3v * SKI_A_LA_CARTE_3V_DAY
+            + local_direct_cost
         )
         salc_label = (
             "Passe Montagne (€10) + Ski à la Carte (€9)"
-            if local_sun_fri_days == 0
+            if local_sun_fri_total == 0
             else "Hybrid: Ski à la Carte (3V days) + Direct Online (local days)"
         )
         add(
@@ -185,18 +234,18 @@ def evaluate_options(
             salc_pp,
             hands_free=True,
             needs_shipping=True,
-            notes="Hands-free gate billing for Full 3V days; buy local days online",
+            notes="Hands-free gate billing on Full 3V days; buy single-area days online",
         )
 
     # 7. Skiogrande (only worthwhile if exclusively skiing Val Thorens/Orelle for <= 3 days)
-    if mode == "single" and area == "val_thorens" and total_days <= 3:
+    if full_3v_days == 0 and area_days["val_thorens"] == total_days and total_days <= 3:
         skio_pp = 15.00 + total_days * 58.80
         add(
             "Skiogrande (€15/yr, Val Thorens/Orelle only)",
             skio_pp,
             hands_free=True,
             needs_shipping=True,
-            notes="-20% (€58.80/day) up to 3 days in VT/Orelle only",
+            notes="-20% (€58.80/day) up to 3 days in Val Thorens/Orelle only",
         )
 
     return sorted(results, key=lambda r: r.per_person)
@@ -210,16 +259,16 @@ def main() -> None:
     )
 
     st.title("⛷️ Les 3 Vallées Ski Pass Optimizer")
-    st.caption("2026/2027 High Season • Finds the cheapest lift pass strategy for your schedule")
+    st.caption("2026/2027 High Season • Finds the cheapest lift pass strategy for your exact day-by-day plan")
 
     st.subheader("1. Your Ski Schedule")
-    total_days = st.slider("How many total days do you plan to ski?", min_value=1, max_value=8, value=5)
+    total_days = st.slider("Total days you plan to ski", min_value=1, max_value=8, value=5)
 
     if total_days in (1, 8):
         consecutive = True
         calendar_span = total_days
     else:
-        consecutive = st.checkbox("Will you ski on consecutive calendar days?", value=True)
+        consecutive = st.checkbox("Skiing on consecutive calendar days", value=True)
         if consecutive:
             calendar_span = total_days
         else:
@@ -231,49 +280,71 @@ def main() -> None:
 
     max_sats = min(2, total_days)
     saturdays = st.radio(
-        "How many Saturdays are included in your ski days?",
+        "Saturdays included in your ski days",
         options=list(range(max_sats + 1)),
         index=min(1, max_sats),
         horizontal=True,
-        help="Online Saturday Full 3 Vallées passes are €67.30 (-20%) if booked before Friday 23:59.",
-    )
-    sun_fri_days = total_days - saturdays
-
-    st.subheader("2. Ski Area Preferences")
-    domain_options = {
-        "full": "Full Les 3 Vallées every ski day",
-        "single": "One single area per day (never crossing valleys on the same day)",
-        "mixed": "Mixed: at least 1 Full 3 Vallées day + single area on remaining days",
-    }
-    mode = st.radio(
-        "How do you plan to explore the ski areas?",
-        options=list(domain_options.keys()),
-        format_func=lambda k: domain_options[k],
+        help="Online Saturday Full 3V passes are €67.30 (-20%) and Les Menuires are €41.00 if booked before Friday 23:59.",
     )
 
-    area = "courchevel"
-    if mode == "full":
-        sun_fri_full_3v = sun_fri_days
+    st.subheader("2. Full 3 Vallées vs. Single-Area Days")
+    full_3v_days = st.slider(
+        "Days skiing the Full Les 3 Vallées domain",
+        min_value=0,
+        max_value=total_days,
+        value=min(3, total_days),
+    )
+    local_days = total_days - full_3v_days
+
+    # Keep default single-area split synced whenever local_days changes
+    if st.session_state.get("prev_local_days") != local_days:
+        st.session_state["prev_local_days"] = local_days
+        st.session_state["days_val_thorens"] = local_days
+        st.session_state["days_meribel"] = 0
+        st.session_state["days_les_menuires"] = 0
+        st.session_state["days_courchevel"] = 0
+
+    area_days = {"val_thorens": 0, "meribel": 0, "les_menuires": 0, "courchevel": 0}
+    if local_days == 0:
+        st.caption("All ski days are set to Full Les 3 Vallées.")
     else:
-        area_options = {
-            "courchevel": "Unknown / Varies → Worst-case single area (Courchevel, €77.00/day)",
-            "val_thorens": "Val Thorens / Orelle (€73.50/day)",
-            "meribel": "Méribel Valley (€71.20/day)",
-            "les_menuires": "Les Menuires / St-Martin (€70.00/day)",
-        }
-        area = st.selectbox(
-            "Which single area will you ski on local days?",
-            options=list(area_options.keys()),
-            format_func=lambda k: area_options[k],
-        )
-        if mode == "single":
-            sun_fri_full_3v = 0
-        else:
-            sun_fri_full_3v = st.selectbox(
-                "How many Sun–Fri days will be Full 3 Vallées days?",
-                options=list(range(0, sun_fri_days + 1)),
-                index=min(1, sun_fri_days),
+        st.markdown(f"**Assign your remaining `{local_days}` single-area day(s) by valley:**")
+        c1, c2 = st.columns(2)
+        with c1:
+            area_days["val_thorens"] = st.number_input(
+                "Val Thorens / Orelle (€73.50/d)",
+                min_value=0,
+                max_value=local_days,
+                key="days_val_thorens",
             )
+            area_days["les_menuires"] = st.number_input(
+                "Les Menuires / St-Martin (€70.00/d)",
+                min_value=0,
+                max_value=local_days,
+                key="days_les_menuires",
+            )
+        with c2:
+            area_days["meribel"] = st.number_input(
+                "Méribel Valley (€71.20/d)",
+                min_value=0,
+                max_value=local_days,
+                key="days_meribel",
+            )
+            area_days["courchevel"] = st.number_input(
+                "Courchevel Valley (€77.00/d)",
+                min_value=0,
+                max_value=local_days,
+                key="days_courchevel",
+            )
+
+        assigned = sum(area_days.values())
+        if assigned != local_days:
+            diff = local_days - assigned
+            action = f"add {diff} more" if diff > 0 else f"remove {-diff}"
+            st.warning(
+                f"Assigned single-area days ({assigned}) must equal {local_days} — please {action} day(s) above."
+            )
+            st.stop()
 
     st.subheader("3. Subgroup & Practical Filters")
     col1, col2 = st.columns(2)
@@ -290,9 +361,8 @@ def main() -> None:
         consecutive=consecutive,
         calendar_span=calendar_span,
         saturdays=saturdays,
-        mode=mode,
-        area=area,
-        sun_fri_full_3v=sun_fri_full_3v,
+        full_3v_days=full_3v_days,
+        area_days=area_days,
         adults=adults,
         youths=youths,
     )
