@@ -90,6 +90,7 @@ def evaluate_options(
     youths: int,
 ) -> list[OptionResult]:
     group_size = adults + youths
+    sun_fri_days = total_days - saturdays
     sun_fri_3v, sat_3v_tickets, sat_menuires_tickets, sun_fri_area = allocate_saturdays(
         saturdays, full_3v_days, area_days
     )
@@ -108,13 +109,8 @@ def evaluate_options(
             )
         )
 
-    # Calculate Sun-Fri local costs (Direct Online vs Pass 3 Vallées Liberté)
-    local_direct_cost = sum(
-        days * AREAS[k][1] for k, days in sun_fri_area.items()
-    )
-    local_liberte_cost = sum(
-        days * AREAS[k][2] for k, days in sun_fri_area.items()
-    )
+    local_direct_cost = sum(days * AREAS[k][1] for k, days in sun_fri_area.items())
+    local_liberte_cost = sum(days * AREAS[k][2] for k, days in sun_fri_area.items())
 
     area_summary = ", ".join(
         f"{days}d {AREAS[k][0]}" for k, days in area_days.items() if days > 0
@@ -136,7 +132,7 @@ def evaluate_options(
             notes="Everyone skis at the child rate across all 3 valleys",
         )
 
-    # 2. Direct Online Single-Day Passes (no subscription, no shipping)
+    # 2. Direct Online Single-Day Passes (no pre-order card or shipping)
     direct_pp = (
         sat_3v_tickets * FULL_3V_SAT
         + sat_menuires_tickets * MENUIRE_SAT
@@ -175,10 +171,10 @@ def evaluate_options(
             FULL_3V_MULTI[calendar_span],
             hands_free=True,
             needs_shipping=False,
-            notes="Covers all 3 valleys every day; refundable until first lift scan",
+            notes="Upgrades all days to Full 3V; refundable until first lift scan",
         )
 
-    # 4. Pass 3 Vallées Liberté (auto-detects single valley vs full 3V each day)
+    # 4. Pass 3 Vallées Liberté (pre-order RFID card; auto-detects local vs Full 3V each day)
     liberte_pp = (
         LIBERTE_UPFRONT
         + sat_3v_tickets * FULL_3V_SAT
@@ -191,61 +187,109 @@ def evaluate_options(
         liberte_pp,
         hands_free=True,
         needs_shipping=True,
-        notes="Auto-bills single-valley (-10%/-15%) or full 3V (-10%, Sat -20%) each day",
+        notes="Auto-bills single-valley (-10%/-15%) or Full 3V (-10%, Sat -20%) per day",
     )
 
-    # 5. Passe Montagne App Reload (for Full 3V Sun-Fri days)
-    if sun_fri_3v > 0:
-        pm_pp = (
+    # 5. Passe Montagne — Full 3V across all ski days (always compared using 3V prices)
+    pm_full_3v_pp = (
+        PASSE_MONTAGNE_UPFRONT
+        + saturdays * FULL_3V_SAT
+        + sun_fri_days * PASSE_MONTAGNE_3V_DAY
+    )
+    pm_full_note = (
+        "Load Full 3V days in app each morning (€75.80 Sun–Fri, €67.30 Sat)"
+        if local_sun_fri_total == 0
+        else "Upgrades all days to Full 3V via app reload (€75.80 Sun–Fri, €67.30 Sat)"
+    )
+    add(
+        "Passe Montagne (€10 + €3 card) — Full 3V All Days",
+        pm_full_3v_pp,
+        hands_free=False,
+        needs_shipping=True,
+        notes=pm_full_note,
+    )
+
+    # 5b. Hybrid Passe Montagne (only when mixing Sun-Fri Full 3V days with Sun-Fri local days)
+    if sun_fri_3v > 0 and local_sun_fri_total > 0:
+        pm_hybrid_pp = (
             PASSE_MONTAGNE_UPFRONT
             + sat_3v_tickets * FULL_3V_SAT
             + sat_menuires_tickets * MENUIRE_SAT
             + sun_fri_3v * PASSE_MONTAGNE_3V_DAY
             + local_direct_cost
         )
-        pm_label = (
-            "Passe Montagne (€10 + €3 card)"
-            if local_sun_fri_total == 0
-            else "Hybrid: Passe Montagne (3V days) + Direct Online (local days)"
-        )
         add(
-            pm_label,
-            pm_pp,
+            "Hybrid: Passe Montagne (3V days) + Direct Online (local days)",
+            pm_hybrid_pp,
             hands_free=False,
             needs_shipping=True,
             notes="Load Full 3V days in app each morning; buy single-area days online",
         )
 
-        # 6. Passe Montagne + Ski à la Carte (hands-free auto-billing on Full 3V days)
-        salc_pp = (
+    # 6. Passe Montagne + Ski à la Carte — Full 3V across all ski days (hands-free auto-billing)
+    salc_full_3v_pp = (
+        SKI_A_LA_CARTE_UPFRONT
+        + saturdays * FULL_3V_SAT
+        + sun_fri_days * SKI_A_LA_CARTE_3V_DAY
+    )
+    salc_full_note = (
+        "Hands-free gate billing across Full 3V (€75.70 Sun–Fri, €67.30 Sat)"
+        if local_sun_fri_total == 0
+        else "Hands-free gate billing; upgrades all days to Full 3V (€75.70 Sun–Fri, €67.30 Sat)"
+    )
+    add(
+        "Passe Montagne (€10) + Ski à la Carte (€9) — Full 3V All Days",
+        salc_full_3v_pp,
+        hands_free=True,
+        needs_shipping=True,
+        notes=salc_full_note,
+    )
+
+    # 6b. Hybrid Ski à la Carte (only when mixing Sun-Fri Full 3V days with Sun-Fri local days)
+    if sun_fri_3v > 0 and local_sun_fri_total > 0:
+        salc_hybrid_pp = (
             SKI_A_LA_CARTE_UPFRONT
             + sat_3v_tickets * FULL_3V_SAT
             + sat_menuires_tickets * MENUIRE_SAT
             + sun_fri_3v * SKI_A_LA_CARTE_3V_DAY
             + local_direct_cost
         )
-        salc_label = (
-            "Passe Montagne (€10) + Ski à la Carte (€9)"
-            if local_sun_fri_total == 0
-            else "Hybrid: Ski à la Carte (3V days) + Direct Online (local days)"
-        )
         add(
-            salc_label,
-            salc_pp,
+            "Hybrid: Ski à la Carte (3V days) + Direct Online (local days)",
+            salc_hybrid_pp,
             hands_free=True,
             needs_shipping=True,
             notes="Hands-free gate billing on Full 3V days; buy single-area days online",
         )
 
-    # 7. Skiogrande (only worthwhile if exclusively skiing Val Thorens/Orelle for <= 3 days)
-    if full_3v_days == 0 and area_days["val_thorens"] == total_days and total_days <= 3:
-        skio_pp = 15.00 + total_days * 58.80
+    # 7. Skiogrande (whenever at least 1 Sun-Fri day is in Val Thorens / Orelle)
+    vt_sun_fri = sun_fri_area["val_thorens"]
+    if vt_sun_fri > 0:
+        discounted_vt = min(3, vt_sun_fri)
+        extra_vt = max(0, vt_sun_fri - 3)
+        other_local_cost = sum(
+            days * AREAS[k][1] for k, days in sun_fri_area.items() if k != "val_thorens"
+        )
+        skio_pp = (
+            15.00
+            + discounted_vt * 58.80
+            + extra_vt * AREAS["val_thorens"][1]
+            + sat_3v_tickets * FULL_3V_SAT
+            + sat_menuires_tickets * MENUIRE_SAT
+            + sun_fri_3v * FULL_3V_DAY
+            + other_local_cost
+        )
+        skio_label = (
+            "Skiogrande (€15/yr, Val Thorens/Orelle only)"
+            if full_3v_days == 0 and area_days["val_thorens"] == total_days
+            else "Hybrid: Skiogrande (VT/Orelle days) + Direct Online (other days)"
+        )
         add(
-            "Skiogrande (€15/yr, Val Thorens/Orelle only)",
+            skio_label,
             skio_pp,
             hands_free=True,
             needs_shipping=True,
-            notes="-20% (€58.80/day) up to 3 days in Val Thorens/Orelle only",
+            notes=f"-20% (€58.80/d) on {discounted_vt} VT/Orelle day(s); regular online tickets on other days",
         )
 
     return sorted(results, key=lambda r: r.per_person)
@@ -296,7 +340,6 @@ def main() -> None:
     )
     local_days = total_days - full_3v_days
 
-    # Keep default single-area split synced whenever local_days changes
     if st.session_state.get("prev_local_days") != local_days:
         st.session_state["prev_local_days"] = local_days
         st.session_state["days_val_thorens"] = local_days
