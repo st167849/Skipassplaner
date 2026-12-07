@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from itertools import combinations
 import streamlit as st
 
 # 2026/2027 High Season Adult Rates (EUR)
@@ -18,7 +19,10 @@ FULL_3V_MULTI = {
 }
 FAMILY_FLEX_5_TO_6D = 345.00  # Per person (min 3 skiers: max 2 adults + min 1 youth 5-17)
 
-# Subscription / Card Fees & Discounted Full-3V Sun-Fri Rates
+# Subscription / Card Fees & Discounted Rates
+SKIOGRANDE_UPFRONT = 15.00
+SKIOGRANDE_VT_DAY = 58.80  # -20% off €73.50 (Val Thorens/Orelle only, max 3 days per 7-day window)
+
 PASSE_MONTAGNE_UPFRONT = 13.00  # €10 annual fee + €3 RFID card
 PASSE_MONTAGNE_3V_DAY = 75.80
 
@@ -36,6 +40,19 @@ AREAS = {
     "courchevel": ("Courchevel Valley", 77.00, 69.30, 385.00),
 }
 
+SUBSCRIPTION_CARDS = {
+    "skiogrande": ("Skiogrande (€15)", SKIOGRANDE_UPFRONT, True),
+    "passe_montagne": ("Passe Montagne (€13)", PASSE_MONTAGNE_UPFRONT, False),
+    "ski_a_la_carte": ("Ski à la Carte (€19)", SKI_A_LA_CARTE_UPFRONT, True),
+    "liberte": ("Pass 3 Vallées Liberté (€30)", LIBERTE_UPFRONT, True),
+}
+
+
+@dataclass
+class DaySlot:
+    kind: str  # "full_3v" or area key ("val_thorens", "meribel", "les_menuires", "courchevel")
+    skio_eligible: bool = False  # True if covered by Skiogrande's 3-in-7 discount quota
+
 
 @dataclass
 class OptionResult:
@@ -44,60 +61,123 @@ class OptionResult:
     total_group: float
     hands_free: bool
     needs_shipping: bool
-    notes: str
+    num_cards: int
+    breakdown: str
 
 
-def allocate_saturdays(
-    saturdays: int,
+def build_day_slots(
     full_3v_days: int,
     area_days: dict[str, int],
-) -> tuple[int, int, int, dict[str, int]]:
-    """
-    Assigns available Saturdays to the days that save the most money:
-    1. Full 3V days (€67.30 Sat online vs €75.70-€84.20 Sun-Fri)
-    2. Les Menuires days (€41.00 Sat online vs €70.00 Sun-Fri)
-    3. Remaining most-expensive local days (€67.30 Full 3V Sat online vs €71.20-€77.00 local)
-    """
-    sat_on_3v = min(saturdays, full_3v_days)
-    sun_fri_3v = full_3v_days - sat_on_3v
-    remaining_sats = saturdays - sat_on_3v
-
-    sun_fri_area = dict(area_days)
-    sat_menuires = min(remaining_sats, sun_fri_area["les_menuires"])
-    sun_fri_area["les_menuires"] -= sat_menuires
-    remaining_sats -= sat_menuires
-
-    sat_other_local = 0
-    for area_key in ("courchevel", "val_thorens", "meribel", "les_menuires"):
-        if remaining_sats == 0:
-            break
-        take = min(remaining_sats, sun_fri_area[area_key])
-        sun_fri_area[area_key] -= take
-        sat_other_local += take
-        remaining_sats -= take
-
-    return sun_fri_3v, sat_on_3v + sat_other_local, sat_menuires, sun_fri_area
+    skio_quota: int,
+) -> list[DaySlot]:
+    slots: list[DaySlot] = [DaySlot(kind="full_3v") for _ in range(full_3v_days)]
+    vt_used = 0
+    for area_key, count in area_days.items():
+        for _ in range(count):
+            eligible = area_key == "val_thorens" and vt_used < skio_quota
+            if eligible:
+                vt_used += 1
+            slots.append(DaySlot(kind=area_key, skio_eligible=eligible))
+    return slots
 
 
-def evaluate_options(
+def best_pass_for_day(slot: DaySlot, active_cards: set[str], is_saturday: bool) -> tuple[float, str]:
+    """Returns (lowest_price, pass_label) for a single day given active subscription cards."""
+    candidates: list[tuple[float, str]] = []
+
+    if slot.kind == "full_3v":
+        if is_saturday:
+            candidates.append((FULL_3V_SAT, "Sat Full 3V Online (€67.30)"))
+        else:
+            candidates.append((FULL_3V_DAY, "Direct Full 3V Online (€84.20)"))
+            if "passe_montagne" in active_cards:
+                candidates.append((PASSE_MONTAGNE_3V_DAY, "Passe Montagne 3V (€75.80)"))
+            if "ski_a_la_carte" in active_cards:
+                candidates.append((SKI_A_LA_CARTE_3V_DAY, "Ski à la Carte 3V (€75.70)"))
+            if "liberte" in active_cards:
+                candidates.append((LIBERTE_3V_DAY, "Liberté 3V (€75.78)"))
+    else:
+        area_label, pub_rate, lib_rate, _ = AREAS[slot.kind]
+        candidates.append((pub_rate, f"Direct {area_label} Online (€{pub_rate:.2f})"))
+
+        if is_saturday:
+            if slot.kind == "les_menuires":
+                candidates.append((MENUIRE_SAT, "Sat Les Menuires Online (€41.00)"))
+            else:
+                candidates.append((FULL_3V_SAT, "Sat Full 3V Online (€67.30)"))
+
+        if slot.skio_eligible and "skiogrande" in active_cards:
+            candidates.append((SKIOGRANDE_VT_DAY, "Skiogrande VT/Orelle (€58.80)"))
+
+        if "liberte" in active_cards:
+            candidates.append((lib_rate, f"Liberté {area_label} (€{lib_rate:.2f})"))
+
+        # Pre-order Full 3V passes can also cover a local day (saves money vs €77 Courchevel)
+        if not is_saturday:
+            if "passe_montagne" in active_cards:
+                candidates.append((PASSE_MONTAGNE_3V_DAY, "Passe Montagne 3V (€75.80)"))
+            if "ski_a_la_carte" in active_cards:
+                candidates.append((SKI_A_LA_CARTE_3V_DAY, "Ski à la Carte 3V (€75.70)"))
+
+    return min(candidates, key=lambda x: x[0])
+
+
+def price_subset_with_optimal_saturdays(
+    slots: list[DaySlot],
+    active_cards: set[str],
+    saturdays: int,
+) -> tuple[float, dict[str, int]]:
+    """Assigns available Saturdays to the days where Saturday pricing yields the largest drop."""
+    sun_fri_choices = [best_pass_for_day(s, active_cards, is_saturday=False) for s in slots]
+    sat_choices = [best_pass_for_day(s, active_cards, is_saturday=True) for s in slots]
+
+    # Pick indices with greatest savings when scheduled on a Saturday
+    indexed_savings = sorted(
+        range(len(slots)),
+        key=lambda i: sun_fri_choices[i][0] - sat_choices[i][0],
+        reverse=True,
+    )
+    sat_indices = set(indexed_savings[:saturdays])
+
+    upfront = sum(SUBSCRIPTION_CARDS[c][1] for c in active_cards)
+    total = upfront
+    usage_counts: dict[str, int] = {}
+
+    for i in range(len(slots)):
+        price, label = sat_choices[i] if i in sat_indices else sun_fri_choices[i]
+        total += price
+        usage_counts[label] = usage_counts.get(label, 0) + 1
+
+    return total, usage_counts
+
+
+def evaluate_all_combinations(
     total_days: int,
     consecutive: bool,
     calendar_span: int,
     saturdays: int,
     full_3v_days: int,
     area_days: dict[str, int],
+    skio_quota: int,
     adults: int,
     youths: int,
 ) -> list[OptionResult]:
     group_size = adults + youths
-    sun_fri_days = total_days - saturdays
-    sun_fri_3v, sat_3v_tickets, sat_menuires_tickets, sun_fri_area = allocate_saturdays(
-        saturdays, full_3v_days, area_days
-    )
-    local_sun_fri_total = sum(sun_fri_area.values())
+    slots = build_day_slots(full_3v_days, area_days, skio_quota)
     results: list[OptionResult] = []
+    seen_names: set[str] = set()
 
-    def add(name: str, per_person: float, hands_free: bool, needs_shipping: bool, notes: str) -> None:
+    def add(
+        name: str,
+        per_person: float,
+        hands_free: bool,
+        needs_shipping: bool,
+        num_cards: int,
+        breakdown: str,
+    ) -> None:
+        if name in seen_names:
+            return
+        seen_names.add(name)
         results.append(
             OptionResult(
                 name=name,
@@ -105,16 +185,10 @@ def evaluate_options(
                 total_group=round(per_person * group_size, 2),
                 hands_free=hands_free,
                 needs_shipping=needs_shipping,
-                notes=notes,
+                num_cards=num_cards,
+                breakdown=breakdown,
             )
         )
-
-    local_direct_cost = sum(days * AREAS[k][1] for k, days in sun_fri_area.items())
-    local_liberte_cost = sum(days * AREAS[k][2] for k, days in sun_fri_area.items())
-
-    area_summary = ", ".join(
-        f"{days}d {AREAS[k][0]}" for k, days in area_days.items() if days > 0
-    )
 
     # 1. Family Flex check (5 or 6 consecutive days, 3+ people, max 2 adults + min 1 youth)
     if (
@@ -129,30 +203,11 @@ def evaluate_options(
             FAMILY_FLEX_5_TO_6D,
             hands_free=True,
             needs_shipping=False,
-            notes="Everyone skis at the child rate across all 3 valleys",
+            num_cards=0,
+            breakdown="Everyone skis at child rate across all 3 valleys",
         )
 
-    # 2. Direct Online Single-Day Passes (no pre-order card or shipping)
-    direct_pp = (
-        sat_3v_tickets * FULL_3V_SAT
-        + sat_menuires_tickets * MENUIRE_SAT
-        + sun_fri_3v * FULL_3V_DAY
-        + local_direct_cost
-    )
-    direct_label = (
-        "Direct Online Single-Day Passes (Full 3V)"
-        if local_sun_fri_total == 0 and sat_menuires_tickets == 0
-        else "Direct Online Single-Day Passes (Per-Day Tickets)"
-    )
-    add(
-        direct_label,
-        direct_pp,
-        hands_free=False,
-        needs_shipping=False,
-        notes=f"{full_3v_days}d Full 3V + {area_summary or '0d local'} (book Sat passes by Fri 23:59)",
-    )
-
-    # 3. Direct Consecutive Multi-Day Pass (must cover entire calendar_span)
+    # 2. Direct Consecutive Multi-Day Passes (must cover entire calendar_span)
     if calendar_span in FULL_3V_MULTI:
         active_areas = [k for k, d in area_days.items() if d > 0]
         if full_3v_days == 0 and len(active_areas) == 1 and calendar_span in (5, 6):
@@ -164,133 +219,61 @@ def evaluate_options(
                     price_6d,
                     hands_free=True,
                     needs_shipping=False,
-                    notes=f"Covers {calendar_span} consecutive days in {label_area} only",
+                    num_cards=0,
+                    breakdown=f"Consecutive {calendar_span}-day pass in {label_area} only",
                 )
         add(
             f"Direct {calendar_span}-Day Consecutive Full 3V Pass",
             FULL_3V_MULTI[calendar_span],
             hands_free=True,
             needs_shipping=False,
-            notes="Upgrades all days to Full 3V; refundable until first lift scan",
+            num_cards=0,
+            breakdown=f"Covers all {calendar_span} consecutive calendar days across all 3 valleys",
         )
 
-    # 4. Pass 3 Vallées Liberté (pre-order RFID card; auto-detects local vs Full 3V each day)
-    liberte_pp = (
-        LIBERTE_UPFRONT
-        + sat_3v_tickets * FULL_3V_SAT
-        + sat_menuires_tickets * MENUIRE_SAT
-        + sun_fri_3v * LIBERTE_3V_DAY
-        + local_liberte_cost
-    )
-    add(
-        "Pass 3 Vallées Liberté (€30/yr)",
-        liberte_pp,
-        hands_free=True,
-        needs_shipping=True,
-        notes="Auto-bills single-valley (-10%/-15%) or Full 3V (-10%, Sat -20%) per day",
-    )
+    # 3. Evaluate all 2^4 = 16 subsets of subscription cards (including 0 cards = pure Direct Online)
+    card_keys = list(SUBSCRIPTION_CARDS.keys())
+    for r in range(len(card_keys) + 1):
+        for combo in combinations(card_keys, r):
+            # Avoid redundant combos carrying both Passe Montagne and Ski à la Carte
+            if "passe_montagne" in combo and "ski_a_la_carte" in combo:
+                continue
 
-    # 5. Passe Montagne — Full 3V across all ski days (always compared using 3V prices)
-    pm_full_3v_pp = (
-        PASSE_MONTAGNE_UPFRONT
-        + saturdays * FULL_3V_SAT
-        + sun_fri_days * PASSE_MONTAGNE_3V_DAY
-    )
-    pm_full_note = (
-        "Load Full 3V days in app each morning (€75.80 Sun–Fri, €67.30 Sat)"
-        if local_sun_fri_total == 0
-        else "Upgrades all days to Full 3V via app reload (€75.80 Sun–Fri, €67.30 Sat)"
-    )
-    add(
-        "Passe Montagne (€10 + €3 card) — Full 3V All Days",
-        pm_full_3v_pp,
-        hands_free=False,
-        needs_shipping=True,
-        notes=pm_full_note,
-    )
+            active_set = set(combo)
+            total_pp, usage = price_subset_with_optimal_saturdays(slots, active_set, saturdays)
 
-    # 5b. Hybrid Passe Montagne (only when mixing Sun-Fri Full 3V days with Sun-Fri local days)
-    if sun_fri_3v > 0 and local_sun_fri_total > 0:
-        pm_hybrid_pp = (
-            PASSE_MONTAGNE_UPFRONT
-            + sat_3v_tickets * FULL_3V_SAT
-            + sat_menuires_tickets * MENUIRE_SAT
-            + sun_fri_3v * PASSE_MONTAGNE_3V_DAY
-            + local_direct_cost
-        )
-        add(
-            "Hybrid: Passe Montagne (3V days) + Direct Online (local days)",
-            pm_hybrid_pp,
-            hands_free=False,
-            needs_shipping=True,
-            notes="Load Full 3V days in app each morning; buy single-area days online",
-        )
+            # Skip subsets where a paid subscription card was never actually used on any day
+            used_text = " + ".join(f"{cnt}× {lbl}" for lbl, cnt in usage.items())
+            if "skiogrande" in active_set and not any("Skiogrande" in k for k in usage):
+                continue
+            if "passe_montagne" in active_set and not any("Passe Montagne" in k for k in usage):
+                continue
+            if "ski_a_la_carte" in active_set and not any("Ski à la Carte" in k for k in usage):
+                continue
+            if "liberte" in active_set and not any("Liberté" in k for k in usage):
+                continue
 
-    # 6. Passe Montagne + Ski à la Carte — Full 3V across all ski days (hands-free auto-billing)
-    salc_full_3v_pp = (
-        SKI_A_LA_CARTE_UPFRONT
-        + saturdays * FULL_3V_SAT
-        + sun_fri_days * SKI_A_LA_CARTE_3V_DAY
-    )
-    salc_full_note = (
-        "Hands-free gate billing across Full 3V (€75.70 Sun–Fri, €67.30 Sat)"
-        if local_sun_fri_total == 0
-        else "Hands-free gate billing; upgrades all days to Full 3V (€75.70 Sun–Fri, €67.30 Sat)"
-    )
-    add(
-        "Passe Montagne (€10) + Ski à la Carte (€9) — Full 3V All Days",
-        salc_full_3v_pp,
-        hands_free=True,
-        needs_shipping=True,
-        notes=salc_full_note,
-    )
+            if not active_set:
+                name = "Direct Online Single-Day Passes (No Pre-Order Card)"
+                hands_free = False
+                needs_shipping = False
+            else:
+                card_labels = [SUBSCRIPTION_CARDS[c][0] for c in combo]
+                prefix = "Combo: " if len(combo) > 1 else ""
+                name = prefix + " + ".join(card_labels)
+                hands_free = all(SUBSCRIPTION_CARDS[c][2] for c in combo) and not any(
+                    "Online" in k for k in usage
+                )
+                needs_shipping = True
 
-    # 6b. Hybrid Ski à la Carte (only when mixing Sun-Fri Full 3V days with Sun-Fri local days)
-    if sun_fri_3v > 0 and local_sun_fri_total > 0:
-        salc_hybrid_pp = (
-            SKI_A_LA_CARTE_UPFRONT
-            + sat_3v_tickets * FULL_3V_SAT
-            + sat_menuires_tickets * MENUIRE_SAT
-            + sun_fri_3v * SKI_A_LA_CARTE_3V_DAY
-            + local_direct_cost
-        )
-        add(
-            "Hybrid: Ski à la Carte (3V days) + Direct Online (local days)",
-            salc_hybrid_pp,
-            hands_free=True,
-            needs_shipping=True,
-            notes="Hands-free gate billing on Full 3V days; buy single-area days online",
-        )
-
-    # 7. Skiogrande (whenever at least 1 Sun-Fri day is in Val Thorens / Orelle)
-    vt_sun_fri = sun_fri_area["val_thorens"]
-    if vt_sun_fri > 0:
-        discounted_vt = min(3, vt_sun_fri)
-        extra_vt = max(0, vt_sun_fri - 3)
-        other_local_cost = sum(
-            days * AREAS[k][1] for k, days in sun_fri_area.items() if k != "val_thorens"
-        )
-        skio_pp = (
-            15.00
-            + discounted_vt * 58.80
-            + extra_vt * AREAS["val_thorens"][1]
-            + sat_3v_tickets * FULL_3V_SAT
-            + sat_menuires_tickets * MENUIRE_SAT
-            + sun_fri_3v * FULL_3V_DAY
-            + other_local_cost
-        )
-        skio_label = (
-            "Skiogrande (€15/yr, Val Thorens/Orelle only)"
-            if full_3v_days == 0 and area_days["val_thorens"] == total_days
-            else "Hybrid: Skiogrande (VT/Orelle days) + Direct Online (other days)"
-        )
-        add(
-            skio_label,
-            skio_pp,
-            hands_free=True,
-            needs_shipping=True,
-            notes=f"-20% (€58.80/d) on {discounted_vt} VT/Orelle day(s); regular online tickets on other days",
-        )
+            add(
+                name=name,
+                per_person=total_pp,
+                hands_free=hands_free,
+                needs_shipping=needs_shipping,
+                num_cards=len(active_set),
+                breakdown=used_text,
+            )
 
     return sorted(results, key=lambda r: r.per_person)
 
@@ -303,23 +286,23 @@ def main() -> None:
     )
 
     st.title("⛷️ Les 3 Vallées Ski Pass Optimizer")
-    st.caption("2026/2027 High Season • Finds the cheapest lift pass strategy for your exact day-by-day plan")
+    st.caption("2026/2027 High Season • Finds single passes and multi-pass combinations")
 
     st.subheader("1. Your Ski Schedule")
-    total_days = st.slider("Total days you plan to ski", min_value=1, max_value=8, value=5)
+    total_days = st.slider("Total days you plan to ski", min_value=1, max_value=8, value=6)
 
     if total_days in (1, 8):
         consecutive = True
         calendar_span = total_days
     else:
-        consecutive = st.checkbox("Skiing on consecutive calendar days", value=True)
+        consecutive = st.checkbox("Skiing on consecutive calendar days", value=False)
         if consecutive:
             calendar_span = total_days
         else:
             calendar_span = st.selectbox(
                 "Total calendar span (days from your first ski day to your last)",
                 options=list(range(total_days + 1, 9)),
-                index=0,
+                index=len(range(total_days + 1, 9)) - 1,
             )
 
     max_sats = min(2, total_days)
@@ -389,6 +372,15 @@ def main() -> None:
             )
             st.stop()
 
+    # Skiogrande 7-day rolling window option when spanning 8 calendar days
+    skio_quota = 3
+    if calendar_span >= 8 and area_days["val_thorens"] >= 4:
+        allow_4th_skio = st.checkbox(
+            "Skiogrande 8-day rule: I will ski Val Thorens/Orelle on both Day 1 and Day 8 (unlocks 4th discounted day)",
+            value=True,
+        )
+        skio_quota = 4 if allow_4th_skio else 3
+
     st.subheader("3. Subgroup & Practical Filters")
     col1, col2 = st.columns(2)
     with col1:
@@ -396,23 +388,31 @@ def main() -> None:
     with col2:
         youths = st.number_input("Children / Youths (ages 5–17)", min_value=0, max_value=15, value=0)
 
-    hands_free_only = st.checkbox("Require hands-free passes (no morning app reloading)", value=False)
-    can_ship_cards = st.checkbox("I have ~2 weeks for physical RFID card postal delivery", value=True)
+    f1, f2, f3 = st.columns(3)
+    with f1:
+        allow_combos = st.checkbox("Allow combining multiple passes", value=True)
+    with f2:
+        hands_free_only = st.checkbox("Hands-free only", value=False)
+    with f3:
+        can_ship_cards = st.checkbox("Can receive postal cards (~2 wks)", value=True)
 
-    options = evaluate_options(
+    options = evaluate_all_combinations(
         total_days=total_days,
         consecutive=consecutive,
         calendar_span=calendar_span,
         saturdays=saturdays,
         full_3v_days=full_3v_days,
         area_days=area_days,
+        skio_quota=skio_quota,
         adults=adults,
         youths=youths,
     )
 
     filtered = [
         o for o in options
-        if (not hands_free_only or o.hands_free) and (can_ship_cards or not o.needs_shipping)
+        if (allow_combos or o.num_cards <= 1)
+        and (not hands_free_only or o.hands_free)
+        and (can_ship_cards or not o.needs_shipping)
     ]
 
     st.divider()
@@ -428,22 +428,67 @@ def main() -> None:
     m1.metric("Cost per Person", f"€{best.per_person:.2f}")
     if group_size > 1:
         m2.metric(f"Group Total ({group_size} people)", f"€{best.total_group:.2f}")
-    st.info(f"**How it works:** {best.notes}")
+    st.info(f"**Day-by-Day Allocation:** {best.breakdown}")
 
-    st.subheader("All Matching Options (Ranked)")
+    if best.num_cards > 1:
+        st.warning(
+            "**Pocket Tip for Multi-Card Combos:** Keep only the active day's RFID card in your jacket pocket and leave the other card in your backpack/room so lift gates do not scan and bill both cards."
+        )
+
+    st.subheader("All Matching Options & Combinations (Ranked)")
     table_data = [
         {
             "Rank": idx,
-            "Option": opt.name,
+            "Option / Combination": opt.name,
             "Per Person": f"€{opt.per_person:.2f}",
             "Group Total": f"€{opt.total_group:.2f}",
-            "Hands-Free": "Yes" if opt.hands_free else "App/Web",
-            "Postal Card": "Yes" if opt.needs_shipping else "No",
-            "Details": opt.notes,
+            "Postal Cards": opt.num_cards,
+            "Day-by-Day Breakdown": opt.breakdown,
         }
         for idx, opt in enumerate(filtered, start=1)
     ]
     st.dataframe(table_data, use_container_width=True, hide_index=True)
+
+    # Interactive Custom Mix Builder
+    with st.expander("🛠️ Test Your Own Custom Pass Mix (e.g., 3d Skiogrande + 3d Passe Montagne)"):
+        st.caption("Manually assign your ski days across pass types to see the exact price of any custom split.")
+        mc1, mc2 = st.columns(2)
+        with mc1:
+            c_skio = st.number_input("Skiogrande VT/Orelle days (€58.80/d + €15)", 0, total_days, 0)
+            c_pm = st.number_input("Passe Montagne 3V days (€75.80/d + €13)", 0, total_days, 0)
+            c_salc = st.number_input("Ski à la Carte 3V days (€75.70/d + €19)", 0, total_days, 0)
+        with mc2:
+            c_lib_3v = st.number_input("Liberté Full 3V days (€75.78/d + €30)", 0, total_days, 0)
+            c_lib_local = st.number_input("Liberté Single-Valley days (avg ~€64.08/d)", 0, total_days, 0)
+            c_sat = st.number_input("Online Saturday Full 3V days (€67.30/d)", 0, min(2, total_days), 0)
+
+        assigned_custom = c_skio + c_pm + c_salc + c_lib_3v + c_lib_local + c_sat
+        remaining_direct = total_days - assigned_custom
+
+        if remaining_direct < 0:
+            st.error(f"You assigned {assigned_custom} days, which exceeds your {total_days} total ski days.")
+        else:
+            st.caption(f"Remaining `{remaining_direct}` day(s) priced as Direct Full 3V Online (`€84.20/day`).")
+            custom_total = (
+                (SKIOGRANDE_UPFRONT if c_skio > 0 else 0.0)
+                + (PASSE_MONTAGNE_UPFRONT if c_pm > 0 else 0.0)
+                + (SKI_A_LA_CARTE_UPFRONT if c_salc > 0 else 0.0)
+                + (LIBERTE_UPFRONT if (c_lib_3v + c_lib_local) > 0 else 0.0)
+                + c_skio * SKIOGRANDE_VT_DAY
+                + c_pm * PASSE_MONTAGNE_3V_DAY
+                + c_salc * SKI_A_LA_CARTE_3V_DAY
+                + c_lib_3v * LIBERTE_3V_DAY
+                + c_lib_local * 64.08
+                + c_sat * FULL_3V_SAT
+                + remaining_direct * FULL_3V_DAY
+            )
+            diff_vs_best = custom_total - best.per_person
+            st.metric(
+                "Custom Mix Cost per Person",
+                f"€{custom_total:.2f}",
+                delta=f"{diff_vs_best:+.2f} vs. cheapest option",
+                delta_color="inverse",
+            )
 
 
 if __name__ == "__main__":
